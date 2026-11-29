@@ -22,6 +22,7 @@ from drogue.core.errors import (
 )
 from drogue.core.headers import build_429_response, inject_rate_limit_headers
 from drogue.core.identity import RemoteAddressExtractor
+from drogue.core.identity.key import _is_valid_ip
 from drogue.core.rules.resolver import CostResolver
 from drogue.core.rules.rule import AlgorithmType, RateLimitRule, parse_rule_string
 from drogue.core.storage.memory import MemoryStorage
@@ -254,8 +255,11 @@ class DrogueLimiter:
             # pass cookie, deny with the interstitial instead of JSON.
             manager = limiter._challenge_manager
             if manager is not None:
+                context = _request_to_context(request)
                 client_ip = (
-                    request.client.host if request.client else "127.0.0.1"
+                    await limiter.key_func.extract(context)
+                    if isinstance(limiter.key_func, RemoteAddressExtractor)
+                    else (request.client.host if request.client else "127.0.0.1")
                 )
                 if (
                     not manager.has_valid_pass(request.cookies, client_ip)
@@ -313,8 +317,11 @@ class DrogueLimiter:
             @app.post(manager.verify_url)
             async def challenge_verify(request: Request) -> Any:
                 """Verify a challenge token, then set the pass cookie."""
+                context = _request_to_context(request)
                 client_ip = (
-                    request.client.host if request.client else "127.0.0.1"
+                    await limiter.key_func.extract(context)
+                    if isinstance(limiter.key_func, RemoteAddressExtractor)
+                    else (request.client.host if request.client else "127.0.0.1")
                 )
                 form = await _challenge_form(request)
                 next_url = manager.sanitize_next(str(form.get("next", "/")))
@@ -389,7 +396,11 @@ class DrogueLimiter:
                 try:
                     context = _request_to_context(request)
                     key = await limiter.key_func.extract(context)
-                    client_ip = context.get("client", {}).get("host", key)
+                    if _is_valid_ip(key):
+                        context["resolved_ip"] = key
+                        client_ip = key
+                    else:
+                        client_ip = context.get("client", {}).get("host", key)
 
                     # Pipeline check (honeypot, ban, probes, DDoS,
                     # sentinel, circuit breaker)
@@ -600,10 +611,18 @@ class DrogueLimiter:
         """Get or create algorithm instance for a rule.
 
         Each route gets its own algorithm instance (separate token buckets).
+        Cache size is bounded to prevent unbounded memory growth from dynamic limits.
         """
         algo_class = _ALGORITHM_MAP[rule.algorithm]
         cache_key = f"{route_key}:{rule.algorithm.value}:{rule.limit}:{rule.window}"
         if cache_key not in self._algorithms:
+            if len(self._algorithms) >= 1024:
+                # Evict oldest entry (FIFO) to keep memory bounded
+                try:
+                    oldest_key = next(iter(self._algorithms))
+                    del self._algorithms[oldest_key]
+                except (StopIteration, KeyError):
+                    pass
             self._algorithms[cache_key] = algo_class(
                 storage=self.storage,
                 limit=rule.limit,
@@ -639,7 +658,12 @@ class DrogueLimiter:
 
         # Check CIDR filter
         if self._cidr_filter and context:
-            client_ip = context.get("client", {}).get("host", "")
+            resolved = context.get("resolved_ip")
+            client_ip = (
+                str(resolved)
+                if resolved
+                else (key if _is_valid_ip(key) else context.get("client", {}).get("host", ""))
+            )
             if client_ip and self._cidr_filter.is_denied(client_ip):
                 # Deny immediately
                 from drogue.core.abstracts import AcquireResult
@@ -958,6 +982,40 @@ class DrogueLimiter:
 
         return decorator
 
+    async def acquire_ws(
+        self,
+        websocket: Any,
+        rule_str: RateLimitRule | str = "60/minute",
+        cost: int = 1,
+        key_func: IdentityExtractor | None = None,
+    ) -> AcquireResult:
+        """Rate limit an individual incoming WebSocket message or frame.
+
+        Enforces rate limits on messages received over an open WebSocket connection.
+
+        Usage in endpoint:
+            @app.websocket("/ws")
+            async def ws_endpoint(ws: WebSocket):
+                await ws.accept()
+                while True:
+                    data = await ws.receive_text()
+                    res = await limiter.acquire_ws(ws, "30/minute")
+                    if not res.allowed:
+                        await ws.send_json({"error": "rate_limit_exceeded", "retry_after": res.retry_after})
+                        continue
+                    await ws.send_text(f"echo: {data}")
+        """
+        context = _websocket_to_context(websocket)
+        extractor = key_func or self.key_func
+        key = await extractor.extract(context)
+        rule = (
+            parse_rule_string(rule_str, cost=cost)
+            if isinstance(rule_str, str)
+            else rule_str
+        )
+        ws_path = getattr(websocket, "scope", {}).get("path", "ws")
+        return await self._check(key, rule, context, route_key=f"ws_msg:{ws_path}")
+
 
 def _get_session_id(context: dict[str, Any] | None, header_name: str) -> str | None:
     """Extract a defense-randomizer session id from request headers.
@@ -1018,7 +1076,7 @@ def _websocket_to_context(websocket: Any) -> dict[str, Any]:
     return {
         "client": {"host": websocket.client.host if websocket.client else "127.0.0.1"},
         "headers": dict(websocket.headers),
-        "path": websocket.url.path,
+        "path": getattr(getattr(websocket, "url", None), "path", getattr(websocket, "scope", {}).get("path", "/ws")),
         "method": "WS",
         "state": getattr(websocket, "state", None),
         "request": websocket,

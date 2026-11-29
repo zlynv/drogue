@@ -6,6 +6,7 @@ import time
 
 from drogue.core.abstracts import AcquireResult, Algorithm, Storage
 from drogue.core.errors import BackendFailure
+from drogue.utils.time import Clock, MonotonicClock, SystemClock
 
 
 class FixedWindowAlgorithm(Algorithm):
@@ -24,6 +25,7 @@ class FixedWindowAlgorithm(Algorithm):
         storage: Storage,
         limit: int,
         window: float,
+        clock: Clock | None = None,
     ) -> None:
         if limit < 1:
             raise ValueError(f"limit must be >= 1, got {limit}")
@@ -32,6 +34,12 @@ class FixedWindowAlgorithm(Algorithm):
         self.storage = storage
         self.limit = limit
         self.window = window
+        if clock is not None:
+            self.clock = clock
+        elif storage.__class__.__name__ in ("RedisStorage", "MongoDBStorage"):
+            self.clock = SystemClock()
+        else:
+            self.clock = MonotonicClock()
 
     def _make_key(self, key: str, window_id: int) -> str:
         return f"drogue:fw:{key}:{window_id}"
@@ -47,12 +55,12 @@ class FixedWindowAlgorithm(Algorithm):
         timeout: float | None = None,
     ) -> AcquireResult:
         max_retries = 5
-        start = time.monotonic()
+        block_start = time.monotonic()
         attempt = 0
 
         try:
             while attempt < max_retries:
-                now = time.monotonic()
+                now = self.clock.now()
                 window_id = self._get_window_id(now)
                 storage_key = self._make_key(key, window_id)
 
@@ -87,7 +95,7 @@ class FixedWindowAlgorithm(Algorithm):
 
                 if block and timeout is not None:
                     remaining_wait = min(
-                        retry_after, timeout - (time.monotonic() - start)
+                        retry_after, timeout - (time.monotonic() - block_start)
                     )
                     if remaining_wait <= 0:
                         remaining = max(0, self.limit - (new_count - cost))
@@ -129,7 +137,7 @@ class FixedWindowAlgorithm(Algorithm):
 
     async def peek(self, key: str) -> AcquireResult:
         """Check state without consuming tokens."""
-        now = time.monotonic()
+        now = self.clock.now()
         window_id = self._get_window_id(now)
         storage_key = self._make_key(key, window_id)
 
@@ -141,7 +149,7 @@ class FixedWindowAlgorithm(Algorithm):
             allowed=remaining > 0,
             remaining=remaining,
             limit=self.limit,
-            reset_at=time.time() + (next_window - time.monotonic()),
+            reset_at=time.time() + max(0.0, next_window - now),
         )
 
     async def reset(self, key: str) -> None:

@@ -6,6 +6,7 @@ import time
 
 from drogue.core.abstracts import AcquireResult, Algorithm, Storage
 from drogue.core.errors import BackendFailure
+from drogue.utils.time import Clock, MonotonicClock, SystemClock
 
 
 class LeakyBucketAlgorithm(Algorithm):
@@ -33,6 +34,7 @@ class LeakyBucketAlgorithm(Algorithm):
         storage: Storage,
         limit: int,
         window: float,
+        clock: Clock | None = None,
     ) -> None:
         self.storage = storage
         if limit < 1:
@@ -40,6 +42,12 @@ class LeakyBucketAlgorithm(Algorithm):
         self.limit = limit
         self.window = window
         self.leak_rate = limit / window  # requests leaked per second
+        if clock is not None:
+            self.clock = clock
+        elif storage.__class__.__name__ in ("RedisStorage", "MongoDBStorage"):
+            self.clock = SystemClock()
+        else:
+            self.clock = MonotonicClock()
 
     def _make_key(self, key: str) -> str:
         return f"drogue:lb:{key}"
@@ -58,7 +66,7 @@ class LeakyBucketAlgorithm(Algorithm):
         timeout: float | None = None,
     ) -> AcquireResult:
         storage_key = self._make_key(key)
-        now = time.monotonic()
+        now = self.clock.now()
 
         try:
             if block:
@@ -159,18 +167,18 @@ class LeakyBucketAlgorithm(Algorithm):
         self, storage_key: str, cost: int, timeout: float | None, now: float
     ) -> AcquireResult:
         """Try to acquire, blocking until available or timeout."""
-        start = time.monotonic()
+        start = self.clock.now()
         max_wait = timeout or float("inf")
 
         while True:
-            result = await self._acquire_non_blocking(storage_key, cost, time.monotonic())
+            result = await self._acquire_non_blocking(storage_key, cost, self.clock.now())
             if result.allowed:
                 return result
 
             if result.retry_after is None:
                 return result
 
-            elapsed = time.monotonic() - start
+            elapsed = self.clock.now() - start
             remaining_wait = min(result.retry_after, max_wait - elapsed)
 
             if remaining_wait <= 0:
@@ -182,7 +190,7 @@ class LeakyBucketAlgorithm(Algorithm):
         """Check state without consuming."""
         storage_key = self._make_key(key)
         state = await self.storage.get(storage_key)
-        now = time.monotonic()
+        now = self.clock.now()
 
         if state is None:
             return AcquireResult(

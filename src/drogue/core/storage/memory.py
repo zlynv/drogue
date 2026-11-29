@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 from typing import Any
@@ -22,6 +23,7 @@ class MemoryStorage(Storage):
         self._initialized = False
         self._ops_since_cleanup = 0
         self._cleanup_interval = 100  # run cleanup every N ops
+        self._cleanup_cursor = 0
 
     async def initialize(self) -> None:
         self._initialized = True
@@ -30,19 +32,35 @@ class MemoryStorage(Storage):
         self._store.clear()
         self._initialized = False
 
-    def _cleanup_expired(self) -> None:
-        """Remove expired keys (called lazily)."""
+    def _cleanup_expired(self, max_samples: int | None = None) -> None:
+        """Remove expired keys (called lazily).
+
+        When max_samples is given, samples a bounded slice of keys rather than
+        scanning the entire dictionary, avoiding write-latency spikes on large tables.
+        """
         now = time.monotonic()
-        expired = [k for k, (_, exp) in self._store.items() if exp is not None and exp <= now]
+        total = len(self._store)
+        if max_samples is None or total <= max_samples:
+            expired = [k for k, (_, exp) in self._store.items() if exp is not None and exp <= now]
+            self._cleanup_cursor = 0
+        else:
+            start = self._cleanup_cursor % total
+            end = start + max_samples
+            expired = [
+                k
+                for k, (_, exp) in itertools.islice(self._store.items(), start, end)
+                if exp is not None and exp <= now
+            ]
+            self._cleanup_cursor = 0 if end >= total else end - len(expired)
         for k in expired:
-            del self._store[k]
+            self._store.pop(k, None)
 
     def _maybe_cleanup(self) -> None:
         """Periodically clean up expired keys on write operations."""
         self._ops_since_cleanup += 1
         if self._ops_since_cleanup >= self._cleanup_interval:
             self._ops_since_cleanup = 0
-            self._cleanup_expired()
+            self._cleanup_expired(max_samples=100)
 
     async def incr(self, key: str, window: float, amount: int = 1) -> int:
         with self._lock:

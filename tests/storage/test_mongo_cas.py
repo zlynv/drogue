@@ -240,3 +240,30 @@ class TestExpiryUsesUtcDatetimes:
         trigger = collection.count_documents.call_args
         future_expiry = trigger.args[0]["$or"][1]["expiry"]["$gt"]
         assert isinstance(future_expiry, datetime)
+
+    @pytest.mark.asyncio
+    async def test_incr_handles_duplicate_key_error(
+        self, storage: MongoDBStorage, collection: MagicMock
+    ) -> None:
+        collection.find_one_and_update.side_effect = [
+            _StubDuplicateKeyError("duplicate key"),
+            {"key": "k", "value": 1, "expiry": _utc() + timedelta(seconds=60)},
+        ]
+
+        result = await storage.incr("k", window=60.0, amount=1)
+        assert result == 1
+        assert collection.find_one_and_update.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_increment_by_handles_duplicate_key_error(
+        self, storage: MongoDBStorage, collection: MagicMock
+    ) -> None:
+        collection.find_one_and_update.side_effect = [
+            _StubDuplicateKeyError("duplicate key"),
+            {"key": "k", "value": 3, "expiry": _utc() + timedelta(seconds=30)},
+        ]
+
+        count, remaining = await storage.increment_by("k", amount=3, window=30.0)
+        assert count == 3
+        assert 28.0 <= remaining <= 31.0
+        assert collection.find_one_and_update.call_count == 2

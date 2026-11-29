@@ -6,10 +6,21 @@ the response.
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import random
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+from drogue.protection.sentinel import extract_features
+
+
+def _is_valid_ip(val: str) -> bool:
+    try:
+        ipaddress.ip_address(val)
+        return True
+    except (ValueError, TypeError):
+        return False
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -112,7 +123,7 @@ class ProtectionPipeline:
         self.trust_max_tracked = trust_max_tracked
         self.sentinel_sample_rate = sentinel_sample_rate
         self.sentinel_block = sentinel_block
-        self.feature_fn = feature_fn
+        self.feature_fn = feature_fn or extract_features
         self._trust_streaks: dict[str, int] = {}
         self._rng = random.Random()
 
@@ -126,7 +137,13 @@ class ProtectionPipeline:
         Returns PipelineResult with allowed=True if all checks pass.
         """
         ctx = context or {}
-        client_ip = ctx.get("client", {}).get("host", key)
+        resolved = ctx.get("resolved_ip")
+        if resolved and _is_valid_ip(str(resolved)):
+            client_ip = str(resolved)
+        elif _is_valid_ip(key):
+            client_ip = key
+        else:
+            client_ip = ctx.get("client", {}).get("host", key)
         path = ctx.get("path", "") or ""
 
         # 1. Honeypot trap paths
@@ -185,10 +202,7 @@ class ProtectionPipeline:
         # at high throughput would dominate CPU)
         if self.sentinel and self._rng.random() < self.sentinel_sample_rate:
             try:
-                fn = self.feature_fn
-                if fn is None:
-                    from drogue.protection.sentinel import extract_features as fn  # type: ignore[no-redef]
-                if self.sentinel.analyze(fn(ctx)):
+                if self.sentinel.analyze(self.feature_fn(ctx)):
                     logger.info("pipeline: sentinel flagged request from %s", key)
                     if self.sentinel_block:
                         return PipelineResult(
@@ -317,3 +331,73 @@ class ProtectionPipeline:
         if self.honeypots:
             stats["honeypots"] = self.honeypots.get_stats()
         return stats
+
+
+def build_cidr_from_config(config: Any) -> Any | None:
+    """Build a CIDRFilter from DrogueConfig if allowlist or denylist is set."""
+    if not (config.cidr_allowlist or config.cidr_denylist):
+        return None
+    from drogue.protection.cidr import CIDRFilter
+
+    return CIDRFilter(
+        allowlist=config.cidr_allowlist,
+        denylist=config.cidr_denylist,
+    )
+
+
+def build_pipeline_from_config(config: Any, storage: Any = None) -> ProtectionPipeline | None:
+    """Build a ProtectionPipeline from DrogueConfig if any defense layer is enabled."""
+    if not (
+        config.ban_enabled
+        or config.ddos_enabled
+        or config.circuit_breaker_enabled
+        or config.probes_enabled
+        or config.trust_enabled
+        or config.sentinel_enabled
+        or config.honeypot_paths
+    ):
+        return None
+
+    from drogue.defense.randomizer import HoneypotManager
+    from drogue.protection.ban import ProgressiveBanManager
+    from drogue.protection.circuit import CircuitBreaker
+    from drogue.protection.ddos import DDoSDetector
+    from drogue.protection.probes import ProbeDetector
+    from drogue.protection.sentinel import SentinelDetector
+    from drogue.protection.trust import TrustManager
+
+    auto_honeypots = None
+    if config.honeypot_paths:
+        auto_honeypots = HoneypotManager()
+        for hp_path in config.honeypot_paths:
+            auto_honeypots.register(hp_path, auto_ban=config.honeypot_ban)
+
+    return ProtectionPipeline(
+        ban=(ProgressiveBanManager(storage=storage) if config.ban_enabled else None),
+        ddos=(
+            DDoSDetector(
+                z_threshold=config.ddos_z_score_threshold,
+                min_clients=config.ddos_min_clients,
+                window=config.ddos_window,
+            )
+            if config.ddos_enabled
+            else None
+        ),
+        circuit=(
+            CircuitBreaker(
+                failure_threshold=config.circuit_failure_threshold,
+                recovery_timeout=config.circuit_recovery_timeout,
+                jitter=config.circuit_jitter,
+            )
+            if config.circuit_breaker_enabled
+            else None
+        ),
+        probes=ProbeDetector() if config.probes_enabled else None,
+        trust=TrustManager() if config.trust_enabled else None,
+        sentinel=SentinelDetector() if config.sentinel_enabled else None,
+        honeypots=auto_honeypots,
+        probes_retry_after=config.probes_retry_after,
+        trust_success_threshold=config.trust_success_threshold,
+        sentinel_sample_rate=config.sentinel_sample_rate,
+        sentinel_block=config.sentinel_block,
+    )

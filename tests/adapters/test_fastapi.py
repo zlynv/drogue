@@ -475,3 +475,30 @@ class TestErrorRendererHook:
         assert r.status_code == 429
         assert "Retry-After" in r.headers
         assert "X-RateLimit-Limit" in r.headers
+
+    @pytest.mark.asyncio
+    async def test_acquire_ws_message_rate_limiting(
+        self, app: FastAPI, storage: MemoryStorage
+    ) -> None:
+        limiter = DrogueLimiter(app, storage=storage)
+        mock_ws = type(
+            "MockWebSocket",
+            (),
+            {
+                "scope": {"type": "websocket", "path": "/chat"},
+                "headers": {},
+                "client": type("Client", (), {"host": "127.0.0.1"})(),
+            },
+        )()
+
+        # Limit to 2 messages per minute
+        res1 = await limiter.acquire_ws(mock_ws, "2/minute")
+        assert res1.allowed is True
+        assert res1.remaining == 1
+
+        res2 = await limiter.acquire_ws(mock_ws, "2/minute")
+        assert res2.allowed is True
+        assert res2.remaining == 0
+
+        res3 = await limiter.acquire_ws(mock_ws, "2/minute")
+        assert res3.allowed is False

@@ -322,3 +322,53 @@ class TestAlgorithmComparison:
             for i in range(3):
                 result = await algo.acquire("test_key")
                 assert result.allowed is True, f"{algo.__class__.__name__} failed at request {i}"
+
+
+class _SimulatedHostClock:
+    def __init__(self, start_time: float) -> None:
+        self.current_time = start_time
+
+    def now(self) -> float:
+        return self.current_time
+
+
+class TestDistributedMultiHostSynchronization:
+    """Verify algorithms share rate limits consistently across distinct host clocks."""
+
+    @pytest.mark.asyncio
+    async def test_token_bucket_shared_across_hosts(self) -> None:
+        storage = MemoryStorage()
+        # Host A has epoch 1700000000.0, Host B is synchronized via NTP
+        clock_a = _SimulatedHostClock(1700000000.0)
+        clock_b = _SimulatedHostClock(1700000000.0)
+
+        host_a_algo = TokenBucketAlgorithm(storage, limit=5, window=10.0, clock=clock_a)
+        host_b_algo = TokenBucketAlgorithm(storage, limit=5, window=10.0, clock=clock_b)
+
+        # Host A consumes 3 tokens
+        for _ in range(3):
+            res = await host_a_algo.acquire("shared_user")
+            assert res.allowed is True
+        assert res.remaining == 2
+
+        # Host B consumes 2 tokens
+        for _ in range(2):
+            res = await host_b_algo.acquire("shared_user")
+            assert res.allowed is True
+        assert res.remaining == 0
+
+        # Host B is now rate limited
+        res = await host_b_algo.acquire("shared_user")
+        assert res.allowed is False
+
+        # Advance both clocks by 4 seconds (refills 4 * (5/10) = 2 tokens)
+        clock_a.current_time += 4.0
+        clock_b.current_time += 4.0
+
+        # Host A can now acquire 2 tokens
+        res = await host_a_algo.acquire("shared_user")
+        assert res.allowed is True
+        res = await host_b_algo.acquire("shared_user")
+        assert res.allowed is True
+        res = await host_a_algo.acquire("shared_user")
+        assert res.allowed is False

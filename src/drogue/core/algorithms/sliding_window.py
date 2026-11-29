@@ -6,6 +6,7 @@ import time
 
 from drogue.core.abstracts import AcquireResult, Algorithm, Storage
 from drogue.core.errors import BackendFailure
+from drogue.utils.time import Clock, MonotonicClock, SystemClock
 
 
 class SlidingWindowAlgorithm(Algorithm):
@@ -29,6 +30,7 @@ class SlidingWindowAlgorithm(Algorithm):
         storage: Storage,
         limit: int,
         window: float,
+        clock: Clock | None = None,
     ) -> None:
         if limit < 1:
             raise ValueError(f"limit must be >= 1, got {limit}")
@@ -37,6 +39,12 @@ class SlidingWindowAlgorithm(Algorithm):
         self.storage = storage
         self.limit = limit
         self.window = window
+        if clock is not None:
+            self.clock = clock
+        elif storage.__class__.__name__ in ("RedisStorage", "MongoDBStorage"):
+            self.clock = SystemClock()
+        else:
+            self.clock = MonotonicClock()
 
     def _make_key(self, key: str, window_id: int) -> str:
         return f"drogue:sw:{key}:{window_id}"
@@ -60,8 +68,8 @@ class SlidingWindowAlgorithm(Algorithm):
         block: bool = False,
         timeout: float | None = None,
     ) -> AcquireResult:
-        now = time.monotonic()
-        start = now
+        now = self.clock.now()
+        block_start = time.monotonic()
         max_retries = 5
         attempt = 0
 
@@ -108,7 +116,7 @@ class SlidingWindowAlgorithm(Algorithm):
                 retry_after = self.window - elapsed
                 if block and timeout is not None:
                     remaining_wait = min(
-                        retry_after, timeout - (time.monotonic() - start)
+                        retry_after, timeout - (time.monotonic() - block_start)
                     )
                     if remaining_wait <= 0:
                         remaining = max(0, int(self.limit - estimated))
@@ -120,7 +128,7 @@ class SlidingWindowAlgorithm(Algorithm):
                             reset_at=time.time() + retry_after,
                         )
                     await asyncio.sleep(min(remaining_wait, 0.1))
-                    now = time.monotonic()
+                    now = self.clock.now()
                     continue
 
                 remaining = max(0, int(self.limit - estimated))
@@ -151,7 +159,7 @@ class SlidingWindowAlgorithm(Algorithm):
 
     async def peek(self, key: str) -> AcquireResult:
         """Check state without consuming tokens."""
-        now = time.monotonic()
+        now = self.clock.now()
         current_window = self._get_window_id(now)
         previous_window = current_window - 1
         elapsed = self._get_elapsed(now)
@@ -174,7 +182,7 @@ class SlidingWindowAlgorithm(Algorithm):
         )
 
     async def reset(self, key: str) -> None:
-        now = time.monotonic()
+        now = self.clock.now()
         current_window = self._get_window_id(now)
         previous_window = current_window - 1
 

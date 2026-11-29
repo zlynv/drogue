@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import unittest.mock as mock
 
+import pytest
+
+pytest.importorskip("rest_framework")
+
 from django.test import RequestFactory, SimpleTestCase, override_settings
 
 import drogue.adapters.django.throttle as throttle_mod

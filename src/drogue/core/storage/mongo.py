@@ -76,17 +76,42 @@ class MongoDBStorage(Storage):
         # MongoDB TTL index handles this automatically
         pass
 
+    async def _incr_with_expiry_reset(
+        self, key: str, amount: int, window: float, now: datetime
+    ) -> dict[str, Any] | None:
+        """Atomically increment an active key, resetting it if expired."""
+        new_expiry = now + timedelta(seconds=window)
+        try:
+            return await self._collection.find_one_and_update(
+                {"key": key, "$or": [{"expiry": None}, {"expiry": {"$gt": now}}]},
+                {
+                    "$inc": {"value": amount},
+                    "$setOnInsert": {"expiry": new_expiry},
+                },
+                upsert=True,
+                return_document=True,
+            )
+        except Exception as exc:
+            if not _is_duplicate_key_error(exc):
+                raise
+            # Expired document still present before TTL reaper: reset only if still expired.
+            reset_doc = await self._collection.find_one_and_update(
+                {"key": key, "expiry": {"$lte": now}},
+                {"$set": {"value": amount, "expiry": new_expiry}},
+                return_document=True,
+            )
+            if reset_doc is not None:
+                return reset_doc
+            # Another concurrent caller just reset it; increment the fresh document.
+            return await self._collection.find_one_and_update(
+                {"key": key, "$or": [{"expiry": None}, {"expiry": {"$gt": now}}]},
+                {"$inc": {"value": amount}},
+                return_document=True,
+            )
+
     async def incr(self, key: str, window: float, amount: int = 1) -> int:
         now = _utcnow()
-        result = await self._collection.find_one_and_update(
-            {"key": key, "$or": [{"expiry": None}, {"expiry": {"$gt": now}}]},
-            {
-                "$inc": {"value": amount},
-                "$setOnInsert": {"expiry": now + timedelta(seconds=window)},
-            },
-            upsert=True,
-            return_document=True,
-        )
+        result = await self._incr_with_expiry_reset(key, amount, window, now)
         return result["value"] if result else amount
 
     async def get(self, key: str) -> Any:
@@ -149,15 +174,7 @@ class MongoDBStorage(Storage):
         self, key: str, amount: int, window: float
     ) -> tuple[int, float]:
         now = _utcnow()
-        result = await self._collection.find_one_and_update(
-            {"key": key, "$or": [{"expiry": None}, {"expiry": {"$gt": now}}]},
-            {
-                "$inc": {"value": amount},
-                "$setOnInsert": {"expiry": now + timedelta(seconds=window)},
-            },
-            upsert=True,
-            return_document=True,
-        )
+        result = await self._incr_with_expiry_reset(key, amount, window, now)
         new_count = result["value"] if result else amount
         expiry = result.get("expiry") if result else now + timedelta(seconds=window)
         remaining = (

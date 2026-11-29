@@ -18,6 +18,7 @@ from drogue.core.algorithms import (
 from drogue.core.config import DrogueConfig
 from drogue.core.headers import build_429_response
 from drogue.core.identity import RemoteAddressExtractor
+from drogue.core.identity.key import _is_valid_ip
 from drogue.core.rules.resolver import CostResolver
 from drogue.core.rules.rule import AlgorithmType, RateLimitRule, parse_rule_string
 from drogue.core.storage.memory import MemoryStorage
@@ -77,6 +78,7 @@ class DrogueRateLimiter:
         key_func: IdentityExtractor | None = None,
         config: DrogueConfig | None = None,
         default_limits: list[str] | None = None,
+        pipeline: Any | None = None,
     ) -> None:
         self.config = config or DrogueConfig()
         self.storage = storage if storage is not None else MemoryStorage()
@@ -87,6 +89,19 @@ class DrogueRateLimiter:
         self._algorithms: dict[str, Algorithm] = {}
         self._route_rules: dict[str, list[RateLimitRule]] = {}
         self._initialized = False
+
+        # CIDR filter & Protection pipeline
+        from drogue.protection.pipeline import (
+            build_cidr_from_config,
+            build_pipeline_from_config,
+        )
+
+        self._cidr_filter = build_cidr_from_config(self.config)
+        self._pipeline = (
+            pipeline
+            if pipeline is not None
+            else build_pipeline_from_config(self.config, self.storage)
+        )
 
         # Global rules
         self._global_rules: list[RateLimitRule] = list(rules or [])
@@ -105,6 +120,12 @@ class DrogueRateLimiter:
         algo_class = _ALGORITHM_MAP[rule.algorithm]
         cache_key = f"{route_key}:{rule.algorithm.value}:{rule.limit}:{rule.window}"
         if cache_key not in self._algorithms:
+            if len(self._algorithms) >= 1024:
+                try:
+                    oldest_key = next(iter(self._algorithms))
+                    del self._algorithms[oldest_key]
+                except (StopIteration, KeyError):
+                    pass
             self._algorithms[cache_key] = algo_class(
                 storage=self.storage,
                 limit=rule.limit,
@@ -120,13 +141,43 @@ class DrogueRateLimiter:
         route_key: str = "",
     ) -> AcquireResult:
         """Check a single rate limit rule."""
+        if self._cidr_filter and context:
+            resolved = context.get("resolved_ip")
+            client_ip = (
+                str(resolved)
+                if resolved
+                else (key if _is_valid_ip(key) else context.get("client", {}).get("host", ""))
+            )
+            if client_ip and self._cidr_filter.is_denied(client_ip):
+                from drogue.core.abstracts import AcquireResult
+                return AcquireResult(allowed=False, limit=rule.limit, remaining=0, retry_after=0.0)
+
+        if self._pipeline is not None:
+            p_result = await self._pipeline.check(key, context)
+            if not p_result.allowed:
+                from drogue.core.abstracts import AcquireResult
+                return AcquireResult(
+                    allowed=False,
+                    limit=rule.limit,
+                    remaining=0,
+                    retry_after=p_result.retry_after or 0.0,
+                )
+
         algo = self._get_algorithm(rule, route_key)
         cost = await CostResolver.resolve_cost(rule, context)
         # Include rule params in the storage key so multiple rules on the
         # same route get separate buckets (mirrors the FastAPI adapter).
         rule_id = f"{rule.algorithm.value}:{rule.limit}:{rule.window}"
         storage_key = f"{route_key}:{rule_id}:{key}" if route_key else key
-        return await algo.acquire(storage_key, cost=cost, block=rule.block, timeout=rule.timeout)
+        result = await algo.acquire(storage_key, cost=cost, block=rule.block, timeout=rule.timeout)
+
+        if self._pipeline is not None:
+            if result.allowed:
+                self._pipeline.record_success(key)
+            else:
+                self._pipeline.record_violation(key)
+
+        return result
 
     def _check_sync(
         self,

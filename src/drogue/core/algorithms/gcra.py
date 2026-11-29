@@ -6,6 +6,7 @@ import time
 
 from drogue.core.abstracts import AcquireResult, Algorithm, Storage
 from drogue.core.errors import BackendFailure
+from drogue.utils.time import Clock, MonotonicClock, SystemClock
 
 
 class GCRAAlgorithm(Algorithm):
@@ -29,6 +30,7 @@ class GCRAAlgorithm(Algorithm):
         storage: Storage,
         limit: int,
         window: float,
+        clock: Clock | None = None,
     ) -> None:
         self.storage = storage
         if limit < 1:
@@ -37,6 +39,12 @@ class GCRAAlgorithm(Algorithm):
         self.window = window
         self.emission_interval = window / limit  # time between allowed requests
         self.burst = limit  # burst capacity
+        if clock is not None:
+            self.clock = clock
+        elif storage.__class__.__name__ in ("RedisStorage", "MongoDBStorage"):
+            self.clock = SystemClock()
+        else:
+            self.clock = MonotonicClock()
 
     def _make_key(self, key: str) -> str:
         return f"drogue:gcra:{key}"
@@ -49,7 +57,7 @@ class GCRAAlgorithm(Algorithm):
         timeout: float | None = None,
     ) -> AcquireResult:
         storage_key = self._make_key(key)
-        now = time.monotonic()
+        now = self.clock.now()
 
         try:
             if block:
@@ -144,18 +152,18 @@ class GCRAAlgorithm(Algorithm):
         self, storage_key: str, cost: int, timeout: float | None, now: float
     ) -> AcquireResult:
         """Try to acquire, blocking until available or timeout."""
-        start = time.monotonic()
+        start = self.clock.now()
         max_wait = timeout or float("inf")
 
         while True:
-            result = await self._acquire_non_blocking(storage_key, cost, time.monotonic())
+            result = await self._acquire_non_blocking(storage_key, cost, self.clock.now())
             if result.allowed:
                 return result
 
             if result.retry_after is None:
                 return result
 
-            elapsed = time.monotonic() - start
+            elapsed = self.clock.now() - start
             remaining_wait = min(result.retry_after, max_wait - elapsed)
 
             if remaining_wait <= 0:
@@ -167,7 +175,7 @@ class GCRAAlgorithm(Algorithm):
         """Check state without consuming."""
         storage_key = self._make_key(key)
         tat = await self.storage.get(storage_key)
-        now = time.monotonic()
+        now = self.clock.now()
 
         if tat is None:
             return AcquireResult(
