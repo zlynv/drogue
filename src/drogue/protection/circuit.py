@@ -124,10 +124,9 @@ class CircuitBreaker:
                 self._state = CircuitState.OPEN
                 self._half_open_calls = 0
                 self._recovery_deadline = now + self._sample_timeout()
-            elif self._state == CircuitState.CLOSED:
-                if self._failure_count >= self.failure_threshold:
-                    self._state = CircuitState.OPEN
-                    self._recovery_deadline = now + self._sample_timeout()
+            elif self._state == CircuitState.CLOSED and self._failure_count >= self.failure_threshold:
+                self._state = CircuitState.OPEN
+                self._recovery_deadline = now + self._sample_timeout()
 
     def get_status(self) -> dict[str, Any]:
         """Get circuit breaker status."""
