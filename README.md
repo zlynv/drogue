@@ -10,7 +10,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/zlynv/drogue?style=social)](https://github.com/zlynv/drogue)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-372%20passing-brightgreen.svg)](https://github.com/zlynv/drogue/actions)
+[![Tests](https://img.shields.io/badge/tests-369%20passing-brightgreen.svg)](https://github.com/zlynv/drogue/actions)
 [![codecov](https://codecov.io/github/zlynv/drogue/graph/badge.svg?token=VVJ3EEPOD7)](https://codecov.io/github/zlynv/drogue)
 [![PyPI version](https://img.shields.io/pypi/v/drogue.svg)](https://pypi.org/project/drogue/)
 [![PyPI downloads](https://img.shields.io/pypi/dm/drogue.svg)](https://pypi.org/project/drogue/)
@@ -26,7 +26,7 @@ Clean APIs, WebSocket support, built-in defense layers. FastAPI, Django, Flask, 
 
 ## What problem does drogue solve?
 
-Most Python rate limiters force `request: Request` into every function signature, coupling your business logic to the rate limiter. drogue extracts identity from the ASGI/WSGI context without polluting endpoint signatures.
+1. **Signature pollution** -- Most Python rate limiters force `request: Request` into every function signature, coupling your business logic to the rate limiter. drogue extracts identity from the ASGI/WSGI context without polluting endpoint signatures.
 
 2. **No WebSocket protection** -- Real-time applications using WebSockets have no built-in rate limiting.
 
@@ -69,7 +69,7 @@ No `request: Request` parameter. Rate limit headers are injected automatically. 
 1. Client sends a request
 2. drogue extracts the client key (IP, user ID, or custom header)
 3. Rules are matched against the route
-4. The algorithm evaluates the request (Token Bucket, Sliding Window, or Fixed Window)
+4. The algorithm evaluates the request (Token Bucket, Sliding Window, Fixed Window, GCRA, or Leaky Bucket)
 5. Protection layers run (DDoS check, trust state, probe detection)
 6. Response is returned with rate limit headers
 
@@ -79,12 +79,12 @@ No `request: Request` parameter. Rate limit headers are injected automatically. 
 
 | Category | What you get |
 |----------|-------------|
-| **Rate Limiting** | Token Bucket, Sliding Window, Fixed Window, cost-aware limits, blocking mode, burst control |
+| **Rate Limiting** | Token Bucket, Sliding Window, Fixed Window, GCRA, Leaky Bucket, cost-aware limits, blocking mode, burst control |
 | **Identity** | IP-based, user-based, header-based, composite extractors, anti-spoof X-Forwarded-For |
 | **Frameworks** | FastAPI (ASGI), Flask (decorator), Django (middleware + decorator), Django REST Framework (throttle) |
 | **DDoS Detection** | Z-score anomaly detection, streaming Sentinel Model, probe pattern detection |
-| **Auto-Ban** | Progressive ban with doubling duration (5m to 160m), configurable thresholds |
-| **Trust System** | State machine (Unknown/Normal/Trusted/Distrusted/Banned), 9x throughput for verified users |
+| **Auto-Ban** | Progressive ban with escalating durations (1m to 24h), configurable thresholds |
+| **Trust System** | State machine (UNKNOWN/EVALUATED/TRUSTED/STANDARD/SUSPICIOUS/POISONED/BANNED), 9x throughput for verified users |
 | **Challenges** | CAPTCHA escalation for page traffic (Turnstile), signed pass cookies, replay-proof tokens |
 | **Circuit Breaker** | Closed/Open/HalfOpen states, automatic recovery |
 | **Adaptive Limits** | CPU and memory-based scaling, reduces limits under system load |
@@ -95,8 +95,6 @@ No `request: Request` parameter. Rate limit headers are injected automatically. 
 | **Shadow Mode** | Test rules without enforcing, collect metrics before go-live |
 
 ---
-
---------|--------|-------
 
 ## Benchmarks
 
@@ -117,13 +115,18 @@ pytest benchmarks/test_memory.py -v --benchmark-only
 ```bash
 pip install drogue
 
-# With framework extras
-pip install drogue[fastapi]   # FastAPI + Starlette
-pip install drogue[django]    # Django
-pip install drogue[flask]     # Flask
-pip install drogue[drf]       # Django REST Framework
-pip install drogue[redis]     # Redis backend
-pip install drogue[all]       # Everything
+# With framework and backend extras
+pip install drogue[fastapi]       # FastAPI + Starlette
+pip install drogue[django]        # Django
+pip install drogue[flask]         # Flask
+pip install drogue[drf]           # Django REST Framework
+pip install drogue[redis]         # Redis backend
+pip install drogue[mongodb]       # MongoDB backend
+pip install drogue[prometheus]    # Prometheus metrics
+pip install drogue[opentelemetry] # OpenTelemetry tracing
+pip install drogue[adaptive]      # CPU/memory adaptive limits
+pip install drogue[turnstile]     # Cloudflare Turnstile challenges
+pip install drogue[all]           # Everything
 ```
 
 ---
@@ -212,8 +215,8 @@ async def get_data():
 ## Advanced Defenses
 
 Beyond rate limiting, drogue ships recon and anomaly defenses that are
-off by default and enable via `DrogueConfig` (FastAPI auto-builds the
-pipeline for them) or through your own `ProtectionPipeline`:
+off by default and enable via `DrogueConfig` (FastAPI, Flask, and Django
+auto-build the pipeline for them) or through your own `ProtectionPipeline`:
 
 - **Probe detection** (`probes_enabled`) -- flags clients scanning many
   paths with high error rates and answers 429.
@@ -239,9 +242,6 @@ pipeline for them) or through your own `ProtectionPipeline`:
   limit via `trust_limit_multiplier`.
 - Sentinel needs a few hundred requests of warm-up before its forest
   exists; until then everything passes.
-- Redis-backed rate-limit state is single-host only in 0.4.0: CAS
-  state stores monotonic-clock timestamps. Multi-host Redis
-  deployments get per-host limiting today.
 - Adaptive limits and trust multipliers adjust the limit by switching
   counter keys, which grants a fresh quota on each adjustment.
 - The probe detector can flag ordinary 404 bursts (three unique 404s
@@ -260,7 +260,7 @@ pipeline for them) or through your own `ProtectionPipeline`:
 | Django | Stable | >=4.2 |
 | Django REST Framework | Stable | >=3.14 |
 | Memory Storage | Stable | -- |
-| Redis Storage | Stable | >=4.0 |
+| Redis Storage | Stable | >=5.0.0 |
 | MongoDB Storage | Alpha | -- |
 
 See [full compatibility matrix](https://zlynv.github.io/drogue/getting-started/compatibility/) for details.
@@ -290,17 +290,16 @@ Report security vulnerabilities via [GitHub's private vulnerability reporting](h
 
 ## Roadmap
 
-- **v0.1** -- Core rate limiting, DDoS detection, three frameworks (current)
-- **v0.2** -- Redis-backed ban state, WebSocket support for Django and Flask
-- **v0.3** -- Trust cache cross-process sync, advanced Sentinel features
-- **v1.0** -- Production-ready, full documentation site
+- **v0.1 – v0.4** -- Core rate limiting (5 algorithms), FastAPI/Flask/Django/DRF adapters, Redis & MongoDB storage, distributed clocks, DDoS/Sentinel/ban/trust/challenge layers *(current)*
+- **v0.5** -- WebSocket support for Django and Flask, shared-storage sync for trust/DDoS/probe state
+- **v1.0** -- Production hardening, full documentation site
 
 ---
 
 ## Development
 
 ```bash
-pip install drogue[dev]
+pip install -e ".[dev,fastapi,flask,drf]"
 pytest
 ruff check src/drogue/
 ```
