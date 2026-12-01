@@ -157,8 +157,8 @@ class DrogueLimiter:
                         honeypot_path, auto_ban=self.config.honeypot_ban
                     )
             pipeline = ProtectionPipeline(
-                probes=ProbeDetector() if self.config.probes_enabled else None,
-                trust=TrustManager() if self.config.trust_enabled else None,
+                probes=ProbeDetector(storage=self.storage) if self.config.probes_enabled else None,
+                trust=TrustManager(storage=self.storage) if self.config.trust_enabled else None,
                 sentinel=SentinelDetector() if self.config.sentinel_enabled else None,
                 honeypots=auto_honeypots,
                 probes_retry_after=self.config.probes_retry_after,
@@ -583,14 +583,14 @@ class DrogueLimiter:
                         # time, so only successes are recorded here.
                         if limiter._pipeline is not None:
                             status = message["status"]
-                            limiter._pipeline.record_probe(
+                            await limiter._pipeline.record_probe_async(
                                 client_ip,
                                 context.get("path", ""),
                                 status,
                                 context.get("method", "GET"),
                             )
                             if 200 <= status < 400:
-                                limiter._pipeline.record_success(key)
+                                await limiter._pipeline.record_success_async(key)
                             elif status >= 500:
                                 limiter._pipeline.record_failure(key)
 
@@ -674,14 +674,19 @@ class DrogueLimiter:
                     retry_after=0,
                 )
 
+        # Preserve the configured base limit for storage-key identity so dynamic
+        # limit adjustments (adaptive, trust, randomizer) never switch counter
+        # keys and grant a fresh quota.
+        base_limit = rule.limit
+
         # Get effective limit (adaptive, trust reward, session jitter)
-        effective_limit = rule.limit
+        effective_limit = base_limit
         if self._adaptive:
             effective_limit = self._adaptive.get_effective_limit(rule.limit)
         if (
             self._trust is not None
             and self.config.trust_limit_multiplier != 1.0
-            and self._trust.is_trusted(key)
+            and await self._trust.is_trusted_async(key)
         ):
             effective_limit = max(
                 1, int(effective_limit * self.config.trust_limit_multiplier)
@@ -722,14 +727,15 @@ class DrogueLimiter:
 
         algo = self._get_algorithm(rule, route_key)
         cost = await CostResolver.resolve_cost(rule, context)
-        # Prefix key with route_key AND rule params to ensure separate storage
-        rule_id = f"{rule.algorithm.value}:{rule.limit}:{rule.window}"
+        # Prefix key with route_key AND static rule params (base_limit, not
+        # effective_limit) so dynamic limit changes share the same counter.
+        rule_id = f"{rule.algorithm.value}:{base_limit}:{rule.window}"
         storage_key = f"{route_key}:{rule_id}:{key}" if route_key else key
         result = await algo.acquire(storage_key, cost=cost, block=rule.block, timeout=rule.timeout)
 
         # Record violation for pipeline ban tracking
         if not result.allowed and self._pipeline is not None:
-            self._pipeline.record_violation(key)
+            await self._pipeline.record_violation_async(key)
 
         # Shadow mode: log but don't enforce
         if rule.shadow or self.config.shadow_enabled:

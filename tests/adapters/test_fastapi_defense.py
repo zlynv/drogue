@@ -91,6 +91,8 @@ class TestHoneypotHttp:
 
 class TestTrustRewardHttp:
     def test_trusted_client_earns_higher_limit(self) -> None:
+        from drogue.core.rules.rule import AlgorithmType
+
         config = DrogueConfig(
             trust_enabled=True,
             trust_success_threshold=2,
@@ -99,7 +101,7 @@ class TestTrustRewardHttp:
         app, limiter = make_app(config)
 
         @app.get("/rewarded")
-        @limiter.limit("2/minute")
+        @limiter.limit("2/minute", algorithm=AlgorithmType.FIXED_WINDOW)
         async def rewarded():
             return {"ok": True}
 
@@ -112,12 +114,10 @@ class TestTrustRewardHttp:
         assert limiter.get_trust_manager() is not None
         assert limiter.get_trust_manager().is_trusted("testclient") is True
 
-        # New 4-token bucket after promotion
+        # Limit raises from 2 to 4 on the SAME counter: 2 already used, so 2 remain (4 total, not 6)
         third = client.get("/rewarded")
         assert third.status_code == 200
         assert third.headers["X-RateLimit-Limit"] == "4"
-        assert client.get("/rewarded").status_code == 200
-        assert client.get("/rewarded").status_code == 200
         assert client.get("/rewarded").status_code == 200
         assert client.get("/rewarded").status_code == 429
 

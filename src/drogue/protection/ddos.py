@@ -5,12 +5,21 @@ that indicate DDoS attacks or scanning activity.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import heapq
+import logging
 import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from drogue.core.abstracts import Storage
+
+logger = logging.getLogger("drogue.ddos")
+_CAS_MAX_RETRIES = 3
 
 
 @dataclass
@@ -112,6 +121,8 @@ class DDoSDetector:
     recompute_interval: float = 1.0
     min_rate_samples: int = 3
     rate_floor: float = 0.1
+    storage: Storage | None = None
+    max_shared_peers: int = 500
 
     # HTTP state
     _client_buckets: dict[str, deque[TrafficSample]] = field(default_factory=dict)
@@ -123,9 +134,13 @@ class DDoSDetector:
     _ws_global_buckets: deque[TrafficSample] = field(default_factory=deque)
     _ws_dist: DistributionStats = field(default_factory=DistributionStats)
 
-    # Timing
+    # Timing & local dist cache for shared storage
     _last_cleanup: float = field(default_factory=time.monotonic)
     _last_recompute: float = field(default_factory=time.monotonic)
+    _last_shared_recompute: dict[str, float] = field(default_factory=dict)
+    _cached_shared_dist: dict[str, tuple[float, DistributionStats, float]] = field(
+        default_factory=dict
+    )
 
     def record(self, client_key: str) -> None:
         """Record an HTTP request from a client."""
@@ -405,3 +420,199 @@ class DDoSDetector:
                 key=lambda k: len(self._ws_client_buckets[k]),
             ):
                 del self._ws_client_buckets[key]
+
+    # ------------------------------------------------------------------
+    # Shared-storage async API (multi-worker best-effort detection)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _client_key_part(client_key: str) -> str:
+        clean = str(client_key or "unknown").strip() or "unknown"
+        if len(clean) > 128 or " " in clean:
+            digest = hashlib.sha256(clean.encode("utf-8", errors="replace")).hexdigest()[:32]
+            return f"sha256:{digest}"
+        return clean
+
+    def _counter_key(self, channel: str, client_key: str, window_id: int) -> str:
+        return f"drogue:ddos:{channel}:c:{self._client_key_part(client_key)}:{window_id}"
+
+    @staticmethod
+    def _peers_key(channel: str) -> str:
+        return f"drogue:ddos:{channel}:peers"
+
+    @staticmethod
+    def _dist_key(channel: str) -> str:
+        return f"drogue:ddos:{channel}:dist"
+
+    async def _shared_client_rate(
+        self, channel: str, client_key: str, now: float
+    ) -> tuple[float, int] | None:
+        """Compute client's sustained rate and total observations from 2-window counters."""
+        assert self.storage is not None
+        win_id = int(now / self.window)
+        elapsed = now - (win_id * self.window)
+        weight = max(0.0, (self.window - elapsed) / self.window)
+        curr_raw = await self.storage.get(self._counter_key(channel, client_key, win_id))
+        prev_raw = await self.storage.get(self._counter_key(channel, client_key, win_id - 1))
+        curr = int(curr_raw) if isinstance(curr_raw, int) and curr_raw > 0 else 0
+        prev = int(prev_raw) if isinstance(prev_raw, int) and prev_raw > 0 else 0
+        total_obs = curr + prev
+        if total_obs < self.min_rate_samples:
+            return None
+        estimated = prev * weight + curr
+        return estimated / self.window, total_obs
+
+    async def _update_shared_peers_and_dist(
+        self, channel: str, client_key: str, now: float
+    ) -> None:
+        """Merge client's rate into bounded shared peers list and refresh dist."""
+        assert self.storage is not None
+        rate_info = await self._shared_client_rate(channel, client_key, now)
+        if rate_info is None:
+            return
+        client_rate, obs_count = rate_info
+        cpart = self._client_key_part(client_key)
+        pkey = self._peers_key(channel)
+        ttl = self.window * 2
+
+        for _ in range(_CAS_MAX_RETRIES):
+            raw = await self.storage.get(pkey)
+            peers: dict[str, tuple[float, float, int]] = {}
+            expected: Any = None
+            if isinstance(raw, list):
+                expected = raw
+                for item in raw:
+                    if isinstance(item, (list, tuple)) and len(item) == 4:
+                        try:
+                            pk = str(item[0])
+                            pr = float(item[1])
+                            pts = float(item[2])
+                            pobs = int(item[3])
+                            if (now - pts) <= self.window:
+                                peers[pk] = (pr, pts, pobs)
+                        except (TypeError, ValueError):
+                            continue
+            elif raw is not None:
+                with contextlib.suppress(Exception):
+                    await self.storage.delete(pkey)
+
+            peers[cpart] = (client_rate, now, obs_count)
+            # Evict oldest peers if over max_shared_peers (LRU)
+            if len(peers) > self.max_shared_peers:
+                sorted_items = sorted(peers.items(), key=lambda kv: kv[1][1], reverse=True)
+                peers = dict(sorted_items[: self.max_shared_peers])
+
+            new_raw = [[k, v[0], v[1], v[2]] for k, v in peers.items()]
+            if await self.storage.compare_and_swap(pkey, expected, new_raw, ttl):
+                dist = DistributionStats()
+                for pr, _pts, pobs in peers.values():
+                    if pobs >= self.min_rate_samples:
+                        dist.update(pr)
+                dist.finalize()
+                dist_payload = [dist.count, dist.mean, dist.m2, dist.is_valid, now]
+                await self.storage.set(self._dist_key(channel), dist_payload, ttl)
+                self._cached_shared_dist[channel] = (now, dist, now)
+                return
+
+    async def record_async(self, client_key: str) -> None:
+        """Record an HTTP request in shared storage (best-effort)."""
+        await self._record_channel_async("http", client_key)
+
+    async def record_ws_async(self, client_key: str) -> None:
+        """Record a WebSocket event in shared storage (best-effort)."""
+        await self._record_channel_async("ws", client_key)
+
+    async def _record_channel_async(self, channel: str, client_key: str) -> None:
+        if self.storage is None:
+            if channel == "ws":
+                self.record_ws(client_key)
+            else:
+                self.record(client_key)
+            return
+
+        now = time.time()
+        win_id = int(now / self.window)
+        ckey = self._counter_key(channel, client_key, win_id)
+        try:
+            count, _ = await self.storage.increment_by(ckey, 1, self.window * 2)
+            last_rec = self._last_shared_recompute.get(channel, 0.0)
+            if (now - last_rec) >= self.recompute_interval or count == self.min_rate_samples:
+                self._last_shared_recompute[channel] = now
+                await self._update_shared_peers_and_dist(channel, client_key, now)
+        except Exception as exc:
+            logger.warning("ddos_record_storage_error channel=%s err=%s", channel, exc)
+
+    async def _get_shared_dist(
+        self, channel: str, now: float
+    ) -> tuple[DistributionStats, float] | None:
+        """Fetch shared distribution snapshot, using short local cache."""
+        assert self.storage is not None
+        cached = self._cached_shared_dist.get(channel)
+        if cached is not None and (now - cached[0]) < self.recompute_interval:
+            return cached[1], cached[2]
+
+        raw = await self.storage.get(self._dist_key(channel))
+        if not isinstance(raw, (list, tuple)) or len(raw) != 5:
+            return None
+        try:
+            dist = DistributionStats(
+                count=int(raw[0]),
+                mean=float(raw[1]),
+                m2=float(raw[2]),
+                is_valid=bool(raw[3]),
+            )
+            updated_at = float(raw[4])
+        except (TypeError, ValueError):
+            return None
+        self._cached_shared_dist[channel] = (now, dist, updated_at)
+        return dist, updated_at
+
+    async def is_anomalous_async(self, client_key: str) -> bool:
+        """Check HTTP or WS anomaly in shared storage (best-effort)."""
+        return (await self.is_http_anomalous_async(client_key)) or (
+            await self.is_ws_anomalous_async(client_key)
+        )
+
+    async def is_http_anomalous_async(self, client_key: str) -> bool:
+        return await self._is_channel_anomalous_async("http", client_key)
+
+    async def is_ws_anomalous_async(self, client_key: str) -> bool:
+        return await self._is_channel_anomalous_async("ws", client_key)
+
+    async def _is_channel_anomalous_async(self, channel: str, client_key: str) -> bool:
+        if self.storage is None:
+            return (
+                self.is_ws_anomalous(client_key)
+                if channel == "ws"
+                else self.is_http_anomalous(client_key)
+            )
+
+        now = time.time()
+        max_stale = min(self.window, max(self.recompute_interval * 5.0, 10.0))
+        try:
+            dist_info = await self._get_shared_dist(channel, now)
+            if dist_info is None:
+                return False
+            dist, updated_at = dist_info
+            if (
+                not dist.is_valid
+                or dist.count < max(3, self.min_clients)
+                or (now - updated_at) > max_stale
+            ):
+                return False
+
+            rate_info = await self._shared_client_rate(channel, client_key, now)
+            if rate_info is None:
+                return False
+            client_rate, _ = rate_info
+        except Exception as exc:
+            logger.warning("ddos_check_storage_error channel=%s err=%s", channel, exc)
+            return False
+
+        loo = dist.stats_without(client_rate)
+        if loo is None or loo[0] < self.min_clients:
+            return False
+        _count, mean, std = loo
+        effective_std = max(std, self.rate_floor)
+        z_score = (client_rate - mean) / effective_std
+        return z_score > self.z_threshold

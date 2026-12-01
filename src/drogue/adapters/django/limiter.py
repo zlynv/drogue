@@ -173,9 +173,9 @@ class DrogueRateLimiter:
 
         if self._pipeline is not None:
             if result.allowed:
-                self._pipeline.record_success(key)
+                await self._pipeline.record_success_async(key)
             else:
-                self._pipeline.record_violation(key)
+                await self._pipeline.record_violation_async(key)
 
         return result
 

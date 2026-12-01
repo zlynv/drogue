@@ -17,15 +17,26 @@ Impact: 60-70% of requests go from ~43μs to ~5μs (9x improvement).
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from drogue.core.errors import BackendFailure
+
+if TYPE_CHECKING:
+    from drogue.core.abstracts import Storage
 
 logger = logging.getLogger("drogue.trust")
+
+# Long-duration TTL used for shared-storage bans (10 years). Storage backends
+# require a finite numeric TTL; this is a long-duration ban, not permanent.
+_LONG_BAN_TTL = 315360000.0
+_CAS_MAX_RETRIES = 5
 
 
 class TrustLevel(Enum):
@@ -92,6 +103,7 @@ class TrustManager:
         standard_ttl: float = 1800.0,  # 30 minutes
         score_threshold_trusted: float = 0.2,
         score_threshold_standard: float = 0.5,
+        storage: Storage | None = None,
     ):
         """Initialize the trust manager.
 
@@ -101,12 +113,14 @@ class TrustManager:
             standard_ttl: TTL for STANDARD fingerprints (seconds).
             score_threshold_trusted: Score below which fingerprint is TRUSTED.
             score_threshold_standard: Score below which fingerprint is STANDARD.
+            storage: Optional shared Storage backend for multi-worker deployments.
         """
         self.max_fingerprints = max_fingerprints
         self.trusted_ttl = trusted_ttl
         self.standard_ttl = standard_ttl
         self.score_threshold_trusted = score_threshold_trusted
         self.score_threshold_standard = score_threshold_standard
+        self.storage = storage
 
         self._lock = threading.RLock()
         self._states: dict[str, TrustState] = {}
@@ -130,6 +144,10 @@ class TrustManager:
         Returns:
             The current trust level.
         """
+        if self.storage is not None:
+            from drogue.utils.async_utils import run_async
+
+            return run_async(self.check_async(fingerprint))
         with self._lock:
             self._stats["total_checks"] += 1
 
@@ -254,6 +272,10 @@ class TrustManager:
 
     def is_banned(self, fingerprint: str) -> bool:
         """Check if a fingerprint is banned."""
+        if self.storage is not None:
+            from drogue.utils.async_utils import run_async
+
+            return run_async(self.is_banned_async(fingerprint))
         return self.check(fingerprint) == TrustLevel.BANNED
 
     def get_state(self, fingerprint: str) -> TrustState | None:
@@ -299,3 +321,289 @@ class TrustManager:
                 break
             oldest_key, _ = self._access_order.popitem(last=False)
             self._states.pop(oldest_key, None)
+
+    # ------------------------------------------------------------------
+    # Shared-storage async API (multi-worker safe)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _state_key(fingerprint: str) -> str:
+        return f"drogue:trust:state:{fingerprint}"
+
+    @staticmethod
+    def _parse_shared_state(
+        raw: Any, now: float
+    ) -> tuple[TrustLevel, float, float | None, int, int] | None:
+        """Parse [level, score, expires_at, version, epoch] from shared storage.
+
+        Returns None if absent, corrupt, or expired.
+        """
+        if raw is None:
+            return None
+        if not isinstance(raw, (list, tuple)) or len(raw) != 5:
+            return None
+        level_str, score_raw, expires_raw, version_raw, epoch_raw = raw
+        try:
+            level = TrustLevel(str(level_str))
+            score = float(score_raw)
+            expires_at = float(expires_raw) if expires_raw is not None else None
+            version = int(version_raw)
+            epoch = int(epoch_raw)
+        except (ValueError, TypeError):
+            return None
+        if expires_at is not None and now >= expires_at:
+            return None
+        return level, score, expires_at, version, epoch
+
+    async def _cleanup_invalid_key(self, key: str) -> None:
+        """Best-effort deletion of corrupt or expired shared trust records."""
+        assert self.storage is not None
+        with contextlib.suppress(Exception):
+            await self.storage.delete(key)
+
+    async def check_async(self, fingerprint: str) -> TrustLevel:
+        """Check trust level in shared storage (fail-closed to UNKNOWN on error)."""
+        if self.storage is None:
+            return self.check(fingerprint)
+
+        key = self._state_key(fingerprint)
+        try:
+            raw = await self.storage.get(key)
+        except Exception as exc:
+            logger.warning("trust_check_storage_error fingerprint=%s err=%s", fingerprint, exc)
+            return TrustLevel.UNKNOWN
+
+        now = time.time()
+        parsed = self._parse_shared_state(raw, now)
+        if parsed is None:
+            if raw is not None:
+                await self._cleanup_invalid_key(key)
+            return TrustLevel.UNKNOWN
+        return parsed[0]
+
+    async def is_trusted_async(self, fingerprint: str) -> bool:
+        """Check if fingerprint is TRUSTED in shared storage (fail-closed False on error)."""
+        return await self.check_async(fingerprint) == TrustLevel.TRUSTED
+
+    async def is_banned_async(self, fingerprint: str) -> bool:
+        """Check if fingerprint is BANNED in shared storage.
+
+        Propagates BackendFailure on storage outages so callers can apply
+        their configured fail-closed policy.
+        """
+        if self.storage is None:
+            return self.is_banned(fingerprint)
+
+        key = self._state_key(fingerprint)
+        try:
+            raw = await self.storage.get(key)
+        except BackendFailure:
+            raise
+        except Exception as exc:
+            raise BackendFailure(
+                message=f"Trust ban check storage error: {exc}",
+                backend=self.storage.__class__.__name__,
+                original_error=exc,
+            ) from exc
+
+        parsed = self._parse_shared_state(raw, time.time())
+        if parsed is None:
+            if raw is not None:
+                await self._cleanup_invalid_key(key)
+            return False
+        return parsed[0] == TrustLevel.BANNED
+
+    async def update_async(
+        self,
+        fingerprint: str,
+        score: float,
+        expected_epoch: int | None = None,
+    ) -> TrustLevel:
+        """Atomically update trust level in shared storage via bounded CAS.
+
+        Never overwrites BANNED state or advances past a newer violation epoch.
+        Fails closed to UNKNOWN on storage error or CAS exhaustion.
+        """
+        if self.storage is None:
+            return self.update(fingerprint, score)
+
+        if score < self.score_threshold_trusted:
+            target_level = TrustLevel.TRUSTED
+            ttl = self.trusted_ttl
+        elif score < self.score_threshold_standard:
+            target_level = TrustLevel.STANDARD
+            ttl = self.standard_ttl
+        else:
+            return TrustLevel.SUSPICIOUS
+
+        key = self._state_key(fingerprint)
+        for _ in range(_CAS_MAX_RETRIES):
+            try:
+                raw = await self.storage.get(key)
+            except Exception as exc:
+                logger.warning("trust_update_storage_error fingerprint=%s err=%s", fingerprint, exc)
+                return TrustLevel.UNKNOWN
+
+            now = time.time()
+            parsed = self._parse_shared_state(raw, now)
+            if parsed is not None:
+                cur_level, _, _, version, epoch = parsed
+                if cur_level == TrustLevel.BANNED:
+                    return TrustLevel.BANNED
+                if expected_epoch is not None and epoch > expected_epoch:
+                    # A violation/poison happened after the caller's streak read.
+                    return cur_level
+                expected = raw
+                new_version = version + 1
+                new_epoch = epoch
+            else:
+                # Key is absent, corrupt, or expired. If corrupt/expired, delete first
+                # so create-if-absent CAS (expected=None) can succeed cleanly.
+                if raw is not None:
+                    await self._cleanup_invalid_key(key)
+                expected = None
+                new_version = 1
+                new_epoch = expected_epoch or 0
+
+            new_payload = [
+                target_level.value,
+                float(score),
+                now + ttl if ttl else None,
+                new_version,
+                new_epoch,
+            ]
+            try:
+                if await self.storage.compare_and_swap(key, expected, new_payload, ttl):
+                    return target_level
+            except Exception as exc:
+                logger.warning("trust_update_cas_error fingerprint=%s err=%s", fingerprint, exc)
+                return TrustLevel.UNKNOWN
+
+        logger.warning("trust_update_cas_exhausted fingerprint=%s", fingerprint)
+        return TrustLevel.UNKNOWN
+
+    async def poison_async(
+        self, fingerprint: str, min_epoch: int | None = None
+    ) -> bool:
+        """Atomically write a POISONED tombstone so stale updates cannot resurrect TRUSTED.
+
+        Raises BackendFailure if shared storage fails or CAS retries exhaust.
+        """
+        if self.storage is None:
+            return self.poison(fingerprint)
+
+        key = self._state_key(fingerprint)
+        for _ in range(_CAS_MAX_RETRIES):
+            try:
+                raw = await self.storage.get(key)
+            except Exception as exc:
+                raise BackendFailure(
+                    message=f"Trust poison storage error: {exc}",
+                    backend=self.storage.__class__.__name__,
+                    original_error=exc,
+                ) from exc
+
+            now = time.time()
+            parsed = self._parse_shared_state(raw, now)
+            if parsed is not None:
+                cur_level, _, _, version, epoch = parsed
+                if cur_level == TrustLevel.BANNED:
+                    return False
+                was_trusted = cur_level == TrustLevel.TRUSTED
+                expected = raw
+                new_version = version + 1
+                new_epoch = max(epoch + 1, min_epoch or 0)
+            else:
+                if raw is not None:
+                    await self._cleanup_invalid_key(key)
+                was_trusted = False
+                expected = None
+                new_version = 1
+                new_epoch = max(1, min_epoch or 0)
+
+            tombstone = [
+                TrustLevel.POISONED.value,
+                1.0,
+                now + self.standard_ttl,
+                new_version,
+                new_epoch,
+            ]
+            try:
+                if await self.storage.compare_and_swap(
+                    key, expected, tombstone, self.standard_ttl
+                ):
+                    if was_trusted:
+                        self._stats["poison_count"] += 1
+                    return was_trusted
+            except Exception as exc:
+                raise BackendFailure(
+                    message=f"Trust poison CAS error: {exc}",
+                    backend=self.storage.__class__.__name__,
+                    original_error=exc,
+                ) from exc
+
+        raise BackendFailure(
+            message=f"Trust poison CAS retries exhausted for {fingerprint}",
+            backend=self.storage.__class__.__name__,
+        )
+
+    async def ban_async(self, fingerprint: str) -> None:
+        """Atomically apply a long-duration ban in shared storage.
+
+        Raises BackendFailure if shared storage fails or CAS retries exhaust;
+        never silently reports success on write failure.
+        """
+        if self.storage is None:
+            self.ban(fingerprint)
+            return
+
+        key = self._state_key(fingerprint)
+        for _ in range(_CAS_MAX_RETRIES):
+            try:
+                raw = await self.storage.get(key)
+            except Exception as exc:
+                raise BackendFailure(
+                    message=f"Trust ban storage error: {exc}",
+                    backend=self.storage.__class__.__name__,
+                    original_error=exc,
+                ) from exc
+
+            now = time.time()
+            parsed = self._parse_shared_state(raw, now)
+            if parsed is not None:
+                cur_level, _, _, version, epoch = parsed
+                if cur_level == TrustLevel.BANNED:
+                    return
+                expected = raw
+                new_version = version + 1
+                new_epoch = epoch + 1
+            else:
+                if raw is not None:
+                    await self._cleanup_invalid_key(key)
+                expected = None
+                new_version = 1
+                new_epoch = 1
+
+            ban_payload = [
+                TrustLevel.BANNED.value,
+                1.0,
+                None,
+                new_version,
+                new_epoch,
+            ]
+            try:
+                if await self.storage.compare_and_swap(
+                    key, expected, ban_payload, _LONG_BAN_TTL
+                ):
+                    return
+            except Exception as exc:
+                raise BackendFailure(
+                    message=f"Trust ban CAS error: {exc}",
+                    backend=self.storage.__class__.__name__,
+                    original_error=exc,
+                ) from exc
+
+        raise BackendFailure(
+            message=f"Trust ban CAS retries exhausted for {fingerprint}",
+            backend=self.storage.__class__.__name__,
+        )

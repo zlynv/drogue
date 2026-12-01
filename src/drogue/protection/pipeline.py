@@ -6,6 +6,7 @@ the response.
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import logging
 import random
@@ -176,7 +177,7 @@ class ProtectionPipeline:
             )
 
         # 3. Probe detection (reconnaissance early warning)
-        if self.probes and self.probes.is_probing(client_ip):
+        if self.probes and await self._probes_is_probing(client_ip):
             logger.info("pipeline: client %s flagged as probing", key)
             return PipelineResult(
                 allowed=False,
@@ -187,8 +188,13 @@ class ProtectionPipeline:
 
         # 4. DDoS detection
         if self.ddos:
-            self.ddos.record(client_ip)
-            if self.ddos.is_anomalous(client_ip):
+            if getattr(self.ddos, "storage", None) is not None:
+                await self.ddos.record_async(client_ip)
+                is_anomalous = await self.ddos.is_anomalous_async(client_ip)
+            else:
+                self.ddos.record(client_ip)
+                is_anomalous = self.ddos.is_anomalous(client_ip)
+            if is_anomalous:
                 logger.info("pipeline: client %s flagged as anomalous by DDoS detector", key)
                 return PipelineResult(
                     allowed=False,
@@ -230,7 +236,7 @@ class ProtectionPipeline:
     def record_violation(self, key: str) -> None:
         """Record a rate limit violation for ban tracking.
 
-        Poisons trust and resets the key's success streak. Ban managers
+        Poisons trust and resets the key's success streak. Managers
         with shared storage are updated via a background bridge so this
         stays synchronous for callers.
         """
@@ -242,7 +248,23 @@ class ProtectionPipeline:
             else:
                 self.ban.record_violation(key)
         if self.trust:
-            self.trust.poison(key)
+            if getattr(self.trust, "storage", None) is not None:
+                from drogue.utils.async_utils import run_async
+
+                run_async(self._record_shared_violation(key))
+            else:
+                self.trust.poison(key)
+        self._trust_streaks.pop(key, None)
+
+    async def record_violation_async(self, key: str) -> None:
+        """Async version of record_violation for native async callers."""
+        if self.ban:
+            await self._ban_record(key)
+        if self.trust:
+            if getattr(self.trust, "storage", None) is not None:
+                await self._record_shared_violation(key)
+            else:
+                self.trust.poison(key)
         self._trust_streaks.pop(key, None)
 
     def record_success(self, key: str) -> None:
@@ -250,6 +272,11 @@ class ProtectionPipeline:
         if self.circuit:
             self.circuit.record_success()
         if self.trust:
+            if getattr(self.trust, "storage", None) is not None:
+                from drogue.utils.async_utils import run_async
+
+                run_async(self._record_shared_success(key))
+                return
             streak = self._trust_streaks.get(key, 0) + 1
             if streak >= self.trust_success_threshold:
                 self.trust.update(key, 0.0)
@@ -258,6 +285,125 @@ class ProtectionPipeline:
                 if len(self._trust_streaks) >= self.trust_max_tracked and key not in self._trust_streaks:
                     self._trust_streaks.pop(next(iter(self._trust_streaks)))
                 self._trust_streaks[key] = streak
+
+    async def record_success_async(self, key: str) -> None:
+        """Async version of record_success for native async callers."""
+        if self.circuit:
+            self.circuit.record_success()
+        if self.trust:
+            if getattr(self.trust, "storage", None) is not None:
+                await self._record_shared_success(key)
+                return
+            streak = self._trust_streaks.get(key, 0) + 1
+            if streak >= self.trust_success_threshold:
+                self.trust.update(key, 0.0)
+                self._trust_streaks.pop(key, None)
+            else:
+                if len(self._trust_streaks) >= self.trust_max_tracked and key not in self._trust_streaks:
+                    self._trust_streaks.pop(next(iter(self._trust_streaks)))
+                self._trust_streaks[key] = streak
+
+    @staticmethod
+    def _streak_key(key: str) -> str:
+        return f"drogue:trust:streak:{key}"
+
+    @staticmethod
+    def _parse_streak(raw: Any) -> tuple[int, int] | None:
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            try:
+                return int(raw[0]), int(raw[1])
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    async def _record_shared_success(self, key: str) -> None:
+        """Atomically advance shared trust streak via CAS with epoch guard."""
+        assert self.trust is not None and self.trust.storage is not None
+        storage = self.trust.storage
+        skey = self._streak_key(key)
+        ttl = self.trust.standard_ttl
+
+        for _ in range(5):
+            try:
+                raw = await storage.get(skey)
+            except Exception as exc:
+                logger.warning("pipeline: streak_get_error key=%s err=%s", key, exc)
+                return
+
+            parsed = self._parse_streak(raw)
+            if parsed is not None:
+                count, epoch = parsed
+                expected = raw
+            else:
+                if raw is not None:
+                    with contextlib.suppress(Exception):
+                        await storage.delete(skey)
+                count, epoch = 0, 0
+                expected = None
+
+            new_count = count + 1
+            promote = new_count >= self.trust_success_threshold
+            next_val = [0 if promote else new_count, epoch]
+            try:
+                if await storage.compare_and_swap(skey, expected, next_val, ttl):
+                    if promote:
+                        await self.trust.update_async(key, 0.0, expected_epoch=epoch)
+                    return
+            except Exception as exc:
+                logger.warning("pipeline: streak_cas_error key=%s err=%s", key, exc)
+                return
+
+        logger.warning("pipeline: streak_cas_exhausted key=%s", key)
+
+    async def _record_shared_violation(self, key: str) -> None:
+        """Atomically reset streak, advance epoch, and poison shared trust state."""
+        assert self.trust is not None and self.trust.storage is not None
+        storage = self.trust.storage
+        skey = self._streak_key(key)
+        ttl = self.trust.standard_ttl
+        new_epoch = 1
+
+        for _ in range(5):
+            try:
+                raw = await storage.get(skey)
+            except Exception as exc:
+                from drogue.core.errors import BackendFailure
+
+                raise BackendFailure(
+                    message=f"Streak violation storage error: {exc}",
+                    backend=storage.__class__.__name__,
+                    original_error=exc,
+                ) from exc
+            parsed = self._parse_streak(raw)
+            if parsed is not None:
+                _, epoch = parsed
+                expected = raw
+                new_epoch = epoch + 1
+            else:
+                if raw is not None:
+                    with contextlib.suppress(Exception):
+                        await storage.delete(skey)
+                expected = None
+                new_epoch = 1
+
+            try:
+                swapped = await storage.compare_and_swap(
+                    skey, expected, [0, new_epoch], ttl
+                )
+            except Exception as exc:
+                from drogue.core.errors import BackendFailure
+
+                raise BackendFailure(
+                    message=f"Streak violation CAS error: {exc}",
+                    backend=storage.__class__.__name__,
+                    original_error=exc,
+                ) from exc
+            if swapped:
+                await self.trust.poison_async(key, min_epoch=new_epoch)
+                return
+
+        # Even if streak CAS exhausted, still poison trust with an escalated epoch
+        await self.trust.poison_async(key, min_epoch=new_epoch)
 
     def record_probe(
         self,
@@ -268,7 +414,26 @@ class ProtectionPipeline:
     ) -> None:
         """Record a completed response for probe detection."""
         if self.probes:
-            self.probes.record(key, path, status_code, method=method)
+            if getattr(self.probes, "storage", None) is not None:
+                from drogue.utils.async_utils import run_async
+
+                run_async(self.probes.record_async(key, path, status_code, method=method))
+            else:
+                self.probes.record(key, path, status_code, method=method)
+
+    async def record_probe_async(
+        self,
+        key: str,
+        path: str,
+        status_code: int,
+        method: str = "GET",
+    ) -> None:
+        """Async version of record_probe for native async callers."""
+        if self.probes:
+            if getattr(self.probes, "storage", None) is not None:
+                await self.probes.record_async(key, path, status_code, method=method)
+            else:
+                self.probes.record(key, path, status_code, method=method)
 
     def record_response(
         self,
@@ -288,6 +453,13 @@ class ProtectionPipeline:
         """Record a failed request for circuit breaker tracking."""
         if self.circuit:
             self.circuit.record_failure()
+
+    async def _probes_is_probing(self, key: str) -> bool:
+        """Probe check that works with in-memory and shared-storage probes."""
+        assert self.probes is not None
+        if getattr(self.probes, "storage", None) is not None:
+            return await self.probes.is_probing_async(key)
+        return self.probes.is_probing(key)
 
     async def _ban_is_banned(self, key: str) -> bool:
         """Ban check that works with in-memory and shared-storage bans."""
@@ -379,6 +551,7 @@ def build_pipeline_from_config(config: Any, storage: Any = None) -> ProtectionPi
                 z_threshold=config.ddos_z_score_threshold,
                 min_clients=config.ddos_min_clients,
                 window=config.ddos_window,
+                storage=storage,
             )
             if config.ddos_enabled
             else None
@@ -392,8 +565,8 @@ def build_pipeline_from_config(config: Any, storage: Any = None) -> ProtectionPi
             if config.circuit_breaker_enabled
             else None
         ),
-        probes=ProbeDetector() if config.probes_enabled else None,
-        trust=TrustManager() if config.trust_enabled else None,
+        probes=ProbeDetector(storage=storage) if config.probes_enabled else None,
+        trust=TrustManager(storage=storage) if config.trust_enabled else None,
         sentinel=SentinelDetector() if config.sentinel_enabled else None,
         honeypots=auto_honeypots,
         probes_retry_after=config.probes_retry_after,

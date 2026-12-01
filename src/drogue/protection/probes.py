@@ -14,14 +14,23 @@ Impact: 30-120 seconds of early warning before attack flood.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import heapq
 import logging
+import re
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from drogue.core.abstracts import Storage
 
 logger = logging.getLogger("drogue.probes")
+
+_CAS_MAX_RETRIES = 5
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass
@@ -74,6 +83,8 @@ class ProbeDetector:
         threat_boost: float = 0.3,
         max_clients: int = 10000,
         cleanup_interval: float = 60.0,
+        storage: Storage | None = None,
+        max_tracked_paths: int = 50,
     ):
         """Initialize the probe detector.
 
@@ -85,6 +96,8 @@ class ProbeDetector:
             threat_boost: Threat score boost for detected probes.
             max_clients: Maximum clients to track.
             cleanup_interval: How often to clean up old data (seconds).
+            storage: Optional shared Storage backend for multi-worker deployments.
+            max_tracked_paths: Maximum distinct paths tracked per client in shared state.
         """
         self.window = window
         self.probe_threshold = probe_threshold
@@ -93,6 +106,8 @@ class ProbeDetector:
         self.threat_boost = threat_boost
         self.max_clients = max_clients
         self.cleanup_interval = cleanup_interval
+        self.storage = storage
+        self.max_tracked_paths = max(1, max_tracked_paths)
 
         self._client_events: dict[str, deque[ProbeEvent]] = defaultdict(
             lambda: deque(maxlen=1000)
@@ -287,3 +302,162 @@ class ProbeDetector:
                 key=lambda k: len(self._client_events[k]),
             ):
                 del self._client_events[cid]
+
+    # ------------------------------------------------------------------
+    # Shared-storage async API (multi-worker best-effort detection)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _client_key_part(client_id: str) -> str:
+        """Bound and sanitize client_id to prevent unbounded Redis key creation."""
+        clean = _CONTROL_CHARS_RE.sub("", str(client_id or "unknown")).strip() or "unknown"
+        if len(clean) > 128 or " " in clean:
+            digest = hashlib.sha256(clean.encode("utf-8", errors="replace")).hexdigest()[:32]
+            return f"sha256:{digest}"
+        return clean
+
+    @staticmethod
+    def _sanitize_path(path: Any) -> str:
+        """Normalize and bound path length to prevent oversized serialized state."""
+        raw = str(path or "/").split("?", 1)[0]
+        clean = _CONTROL_CHARS_RE.sub("", raw).strip() or "/"
+        if len(clean) > 64:
+            digest = hashlib.sha256(clean.encode("utf-8", errors="replace")).hexdigest()[:16]
+            return f"h:{digest}"
+        return clean
+
+    def _win_key(self, client_id: str) -> str:
+        return f"drogue:probe:win:{self._client_key_part(client_id)}"
+
+    def _signal_key(self, client_id: str) -> str:
+        return f"drogue:probe:signal:{self._client_key_part(client_id)}"
+
+    async def record_async(
+        self,
+        client_id: str,
+        path: str,
+        status_code: int,
+        method: str = "GET",
+        timestamp: float | None = None,
+    ) -> None:
+        """Record a request event in shared storage (best-effort)."""
+        if self.storage is None:
+            self.record(client_id, path, status_code, method=method, timestamp=timestamp)
+            return
+
+        now = float(timestamp) if timestamp is not None else time.time()
+        clean_path = self._sanitize_path(path)
+        is_error = int(status_code) >= 400
+        wkey = self._win_key(client_id)
+
+        for _ in range(_CAS_MAX_RETRIES):
+            try:
+                raw = await self.storage.get(wkey)
+            except Exception as exc:
+                logger.warning("probe_record_storage_error client=%s err=%s", client_id, exc)
+                return
+
+            paths: list[str]
+            error_count: int
+            total_count: int
+            first_ts: float
+            expected: Any = None
+
+            if isinstance(raw, (list, tuple)) and len(raw) == 5:
+                try:
+                    raw_paths, raw_err, raw_tot, raw_first, _ = raw
+                    first_ts = float(raw_first)
+                    if (now - first_ts) <= self.window and isinstance(raw_paths, list):
+                        paths = [str(p) for p in raw_paths[: self.max_tracked_paths]]
+                        error_count = int(raw_err)
+                        total_count = int(raw_tot)
+                        expected = raw
+                    else:
+                        # Window expired; delete stale entry before fresh CAS init
+                        with contextlib.suppress(Exception):
+                            await self.storage.delete(wkey)
+                        paths, error_count, total_count, first_ts = [], 0, 0, now
+                except (TypeError, ValueError):
+                    with contextlib.suppress(Exception):
+                        await self.storage.delete(wkey)
+                    paths, error_count, total_count, first_ts = [], 0, 0, now
+            else:
+                if raw is not None:
+                    with contextlib.suppress(Exception):
+                        await self.storage.delete(wkey)
+                paths, error_count, total_count, first_ts = [], 0, 0, now
+
+            if clean_path not in paths and len(paths) < self.max_tracked_paths:
+                paths.append(clean_path)
+            total_count += 1
+            if is_error:
+                error_count += 1
+            last_ts = max(first_ts, now)
+
+            new_win = [paths, error_count, total_count, first_ts, last_ts]
+            try:
+                if await self.storage.compare_and_swap(wkey, expected, new_win, self.window):
+                    time_span = last_ts - first_ts
+                    error_rate = error_count / total_count
+                    if (
+                        total_count >= self.probe_threshold
+                        and len(paths) >= 3
+                        and error_rate >= self.min_error_rate
+                        and time_span <= self.max_time_span
+                    ):
+                        sig_payload = [
+                            len(paths),
+                            error_count,
+                            total_count,
+                            time_span,
+                            now,
+                        ]
+                        with contextlib.suppress(Exception):
+                            await self.storage.set(
+                                self._signal_key(client_id), sig_payload, self.window
+                            )
+                    return
+            except Exception as exc:
+                logger.warning("probe_record_cas_error client=%s err=%s", client_id, exc)
+                return
+
+        logger.warning("probe_record_cas_exhausted client=%s", client_id)
+
+    async def is_probing_async(self, client_id: str) -> bool:
+        """Check if a client is currently flagged as probing (best-effort)."""
+        if self.storage is None:
+            return self.is_probing(client_id)
+
+        skey = self._signal_key(client_id)
+        try:
+            raw = await self.storage.get(skey)
+        except Exception as exc:
+            logger.warning("probe_check_storage_error client=%s err=%s", client_id, exc)
+            return False
+
+        if raw is None:
+            return False
+        if not isinstance(raw, (list, tuple)) or len(raw) != 5:
+            with contextlib.suppress(Exception):
+                await self.storage.delete(skey)
+            return False
+        try:
+            detected_at = float(raw[4])
+        except (TypeError, ValueError):
+            with contextlib.suppress(Exception):
+                await self.storage.delete(skey)
+            return False
+        if (time.time() - detected_at) > self.window:
+            with contextlib.suppress(Exception):
+                await self.storage.delete(skey)
+            return False
+        return True
+
+    async def clear_client_async(self, client_id: str) -> None:
+        """Clear shared probe state for a specific client."""
+        if self.storage is None:
+            self.clear_client(client_id)
+            return
+        with contextlib.suppress(Exception):
+            await self.storage.delete(self._win_key(client_id))
+            await self.storage.delete(self._signal_key(client_id))
