@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.4.2] - 2026-12-01
+
+### Fixed
+
+- Fresh-quota bypass on dynamic limit changes (`AdaptiveRateLimiter`, `TrustManager`, `DefenseRandomizer`) by preserving `base_limit` in storage keys
+- Distributed wall-clock synchronization (`SystemClock`) for `RedisStorage` and `MongoDBStorage` across all 5 algorithms
+- `MongoDBStorage` `DuplicateKeyError` handling during concurrent TTL expiry
+- Bounded adapter `_algorithms` caches and `MemoryStorage` cleanup sampling
+- Auto-built `ProtectionPipeline` and `CIDRFilter` wiring for Flask and Django adapters
+
+### Added
+
+- Shared-storage multi-worker state for `TrustManager`, `ProtectionPipeline` streaks, `ProbeDetector`, and `DDoSDetector`
+- `acquire_ws()` WebSocket message-level rate limiting in FastAPI adapter
+
 ## [0.4.1] - 2026-10-19
 
 ### Added

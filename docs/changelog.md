@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.2
+
+### Fixed
+
+- Fixed fresh-quota bypass where dynamic limit changes (`AdaptiveRateLimiter`, `TrustManager`, `DefenseRandomizer`) switched storage keys and granted a new counter/bucket
+- Synchronized distributed clocks (`SystemClock`) for `RedisStorage` and `MongoDBStorage` across all 5 algorithms
+- Fixed `MongoDBStorage` `DuplicateKeyError` race during TTL reaper cleanup
+- Bounded adapter `_algorithms` caches and `MemoryStorage` cleanup sampling
+- Added `acquire_ws()` message-level WebSocket rate limiting to FastAPI adapter
+- Wired `DrogueConfig` auto-built `ProtectionPipeline` and `CIDRFilter` into Flask and Django adapters
+
+### Added
+
+- Shared-storage support (`RedisStorage` / `MongoDBStorage`) for `TrustManager` (CAS + epoch/version guards, fail-closed `UNKNOWN` on outage), `ProtectionPipeline` streaks, `ProbeDetector` (bounded paths/keys), and `DDoSDetector` (bounded LRU peer sample + staleness guard)
+
 ## 0.4.1
 
 ### Added

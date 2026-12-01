@@ -71,7 +71,7 @@ Drogue's trust state machine assumes:
 - **Suspicious clients** get degraded limits
 - **Banned clients** are blocked entirely
 
-The trust model is per-process by default. In multi-worker deployments, each worker maintains its own trust state.
+With `MemoryStorage` (the default), trust state is per-process. When `RedisStorage` or `MongoDBStorage` is configured, `TrustManager`, `ProtectionPipeline` streaks, `ProgressiveBanManager`, `ProbeDetector`, and `DDoSDetector` share state across workers. If shared storage becomes unreachable, `TrustManager` fails closed to `UNKNOWN` so elevated trust is never granted without verification.
 
 ### Proxy Header Handling
 

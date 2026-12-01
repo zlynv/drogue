@@ -121,7 +121,7 @@ X-RateLimit-Reset: 1690000060
 Retry-After: 30
 ```
 
-### Banned (429)
+### Banned (403)
 
 ```json
 {
@@ -137,11 +137,11 @@ Retry-After: 30
 
 | Category | What you get |
 |----------|-------------|
-| **Rate Limiting** | Token Bucket, Sliding Window, Fixed Window, cost-aware limits, blocking mode |
+| **Rate Limiting** | Token Bucket, Sliding Window, Fixed Window, GCRA, Leaky Bucket, cost-aware limits, blocking mode |
 | **Identity** | IP-based, user-based, header-based, composite extractors |
 | **Frameworks** | FastAPI (ASGI), Flask (decorator), Django (middleware), DRF (throttle) |
 | **DDoS Detection** | Z-score anomaly detection, streaming Sentinel Model |
-| **Auto-Ban** | Progressive ban with doubling duration |
+| **Auto-Ban** | Progressive ban with escalating durations (1m to 24h) |
 | **Trust System** | State machine with fast path for verified users |
 | **Circuit Breaker** | Closed/Open/HalfOpen states |
 | **Probe Detection** | Sequential path detection, timing analysis |
@@ -158,12 +158,17 @@ Retry-After: 30
 ```bash
 pip install drogue
 
-# With framework extras
+# With framework and backend extras
 pip install drogue[fastapi]
 pip install drogue[django]
 pip install drogue[flask]
 pip install drogue[drf]
 pip install drogue[redis]
+pip install drogue[mongodb]
+pip install drogue[prometheus]
+pip install drogue[opentelemetry]
+pip install drogue[adaptive]
+pip install drogue[turnstile]
 pip install drogue[all]
 ```
 
